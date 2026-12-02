@@ -1,0 +1,10 @@
+{
+  "name": "VoxCanvas",
+  "description": "A voice-operated painting studio where pitch, volume, vowels, and consonants shape continuous living brushstrokes.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
