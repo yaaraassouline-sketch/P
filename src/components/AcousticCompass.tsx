@@ -1,41 +1,81 @@
-import { VOWEL_MAP, VowelId, findCardinalDirection } from '../audio/voiceMappings';
+import {
+  ActiveDirectionCategory,
+  SpeechPhase,
+  WORD_DIRECTION_MAP,
+  WordCategory,
+  findCardinalDirection,
+} from '../audio/voiceMappings';
 
 interface AcousticCompassProps {
-  activeVowel: VowelId;
+  activeWord: string;
+  activeWordCategory: WordCategory;
+  phase: SpeechPhase;
+  lastSpeechDurationSec: number;
   travelDx: number;
   travelDy: number;
   isSpiraling: boolean;
-  isSoundActive: boolean;
 }
 
-const COMPASS_LAYOUT: (VowelId | null)[] = [
+const COMPASS_LAYOUT: (ActiveDirectionCategory | null)[] = [
   null,
-  'ah',
+  'animal',
   null,
-  'oh',
-  'eh',
-  'eeh',
+  'compliment',
+  'pronoun',
+  'insult',
   null,
-  'ooh',
+  'furniture',
   null,
 ];
 
 export function AcousticCompass({
-  activeVowel,
+  activeWord,
+  activeWordCategory,
+  phase,
+  lastSpeechDurationSec,
   travelDx,
   travelDy,
   isSpiraling,
-  isSoundActive,
 }: AcousticCompassProps) {
   const dirInfo = findCardinalDirection(travelDx, travelDy, isSpiraling);
+  const isDrawing = phase === 'drawing';
 
   return (
     <div>
-      <div className="flex items-baseline justify-between mb-3">
-        <span className="text-xs font-medium text-zinc-500">Vowel → Line direction</span>
+      <div className="flex items-baseline justify-between mb-1.5">
+        <span className="text-xs font-medium text-zinc-500">Hebrew words → Line direction</span>
         <span className="font-mono text-xs font-medium text-zinc-900 tabular-nums">
           {dirInfo.arrow} {dirInfo.label}
         </span>
+      </div>
+
+      <div className="mb-3 text-xs text-zinc-500 truncate">
+        {phase === 'speaking' ? (
+          <span className="text-zinc-800 font-medium">Listening to word… finish speaking to draw</span>
+        ) : phase === 'analyzing' ? (
+          <span className="text-zinc-800 font-medium">Recognizing Hebrew word…</span>
+        ) : activeWord ? (
+          <>
+            Heard:{' '}
+            <span dir="auto" className="font-medium text-zinc-900">
+              {activeWord}
+            </span>
+            {' · '}
+            <span>
+              {activeWordCategory !== 'none'
+                ? WORD_DIRECTION_MAP[activeWordCategory].shortLabel
+                : 'No category (keeping direction)'}
+            </span>
+            {lastSpeechDurationSec > 0 && (
+              <span className="font-mono tabular-nums text-zinc-400">
+                {' '}
+                · {lastSpeechDurationSec.toFixed(2)}s
+              </span>
+            )}
+          </>
+        ) : (
+          <span>Speak a Hebrew animal, furniture, compliment, insult, or pronoun</span>
+        )}
       </div>
 
       <div className="grid grid-cols-3 gap-1.5">
@@ -44,32 +84,23 @@ export function AcousticCompass({
             return <div key={`empty-${idx}`} className="rounded-lg bg-zinc-50/60" aria-hidden="true" />;
           }
 
-          const spec = VOWEL_MAP[cell];
-          const isMatchedDirection =
-            spec.mode === 'spiral'
-              ? isSpiraling
-              : !isSpiraling &&
-                Math.abs(travelDx - spec.dx) < 0.2 &&
-                Math.abs(travelDy - spec.dy) < 0.2;
-          const isActive = isMatchedDirection || (isSoundActive && activeVowel === spec.id && isSpiraling === (spec.mode === 'spiral'));
+          const spec = WORD_DIRECTION_MAP[cell];
+          const isCategoryActive = activeWordCategory === spec.id;
 
           return (
             <div
               key={spec.id}
               className={`flex flex-col justify-between rounded-lg border px-2 py-2 transition-colors duration-150 ${
-                isActive
-                  ? isSoundActive
+                isCategoryActive
+                  ? isDrawing
                     ? 'border-zinc-900 bg-zinc-900 text-white'
                     : 'border-zinc-400 bg-zinc-100 text-zinc-900'
                   : 'border-zinc-200/80 bg-white text-zinc-600'
               }`}
             >
               <div className="flex items-center justify-between gap-1">
-                <span
-                  dir="rtl"
-                  className="text-[11px] font-semibold leading-tight whitespace-nowrap"
-                >
-                  {spec.label}
+                <span className="text-[11px] font-semibold leading-tight truncate">
+                  {spec.shortLabel}
                 </span>
                 <span className="font-mono text-xs shrink-0" aria-hidden="true">
                   {spec.arrow}
@@ -77,7 +108,7 @@ export function AcousticCompass({
               </div>
               <span
                 className={`mt-1 text-[10px] leading-tight truncate ${
-                  isActive && isSoundActive ? 'text-zinc-300' : 'text-zinc-400'
+                  isCategoryActive && isDrawing ? 'text-zinc-300' : 'text-zinc-400'
                 }`}
               >
                 {spec.directionLabel}
