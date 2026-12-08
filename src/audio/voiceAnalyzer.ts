@@ -143,6 +143,9 @@ export class VoiceAnalyzer {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     this.audioCtx = new AudioContextClass();
+    if (this.audioCtx.state === 'suspended') {
+      await this.audioCtx.resume();
+    }
 
     this.analyser = this.audioCtx.createAnalyser();
     this.analyser.fftSize = 4096;

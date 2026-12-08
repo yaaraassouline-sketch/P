@@ -27,14 +27,14 @@ const VALID_CATEGORIES = new Set<WordCategory>([
   'none',
 ]);
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+function getServerApiKey(): string {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    ''
+  ).trim();
+}
 
 const HEBREW_CHAR_RE = /[\u0590-\u05FF]/;
 const HEBREW_LETTER_RE = /[\u05D0-\u05EA]/g;
@@ -112,10 +112,19 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
-      sendJson(res, 500, { error: 'GEMINI_API_KEY is not configured on the server.' });
+    const apiKey = getServerApiKey();
+    if (!apiKey) {
+      sendJson(res, 500, {
+        error:
+          'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Vercel Project Settings > Environment Variables and redeploy.',
+      });
       return;
     }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',

@@ -27,24 +27,28 @@ const VALID_CATEGORIES = new Set<WordCategory>([
   'none',
 ]);
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+function getServerApiKey(): string {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    ''
+  ).trim();
+}
 
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+function getClients() {
+  const apiKey = getServerApiKey();
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Vercel Project Settings > Environment Variables and redeploy.'
+    );
+  }
+  const headers = { 'User-Agent': 'aistudio-build' };
+  return {
+    ai: new GoogleGenAI({ apiKey, httpOptions: { headers } }),
+    audioAi: new GoogleGenAI({ apiKey, apiVersion: 'v1beta', httpOptions: { headers } }),
+  };
+}
 
 const HEBREW_CHAR_RE = /[\u0590-\u05FF]/;
 const HEBREW_LETTER_RE = /[\u05D0-\u05EA]/g;
@@ -74,9 +78,7 @@ Rules:
 - Return items in the exact order they appear in the input.`;
 
 async function transcribeHebrewAudio(audioBase64: string, mimeType: string): Promise<string> {
-  if (!process.env.GEMINI_API_KEY) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
-  }
+  const { ai, audioAi } = getClients();
 
   const parts = [
     {
@@ -131,9 +133,7 @@ async function classifyUtterance(rawText: string): Promise<ClassifiedToken[]> {
     return [{ word: cleaned, category: 'none' }];
   }
 
-  if (!process.env.GEMINI_API_KEY) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
-  }
+  const { ai } = getClients();
 
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
