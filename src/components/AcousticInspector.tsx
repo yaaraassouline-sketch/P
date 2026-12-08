@@ -1,5 +1,6 @@
 import {
   BASE_LINE_WIDTH_PX,
+  CONSONANT_EFFECT_SPECS,
   PITCH_MAX_HZ,
   PITCH_MIN_HZ,
   VoiceTelemetry,
@@ -29,15 +30,9 @@ export function AcousticInspector({
 
   const statusText = !telemetry.isListening
     ? 'Microphone off'
-    : telemetry.phase === 'speaking'
-      ? 'Speaking word…'
-      : telemetry.phase === 'analyzing'
-        ? 'Recognizing word…'
-        : telemetry.phase === 'drawing'
-          ? `Drawing line ${telemetry.lineCount}`
-          : 'Ready for next word';
-
-  const lastLengthPx = Math.round(telemetry.lastSpeechDurationSec * speedPxPerSec);
+    : telemetry.isSoundActive
+      ? `Painting line ${telemetry.lineCount}`
+      : 'Listening for sound';
 
   return (
     <aside className="rounded-xl border border-zinc-200 bg-white p-5 flex flex-col gap-5">
@@ -45,15 +40,9 @@ export function AcousticInspector({
       <div className="flex items-center justify-between gap-4 pb-4 border-b border-zinc-100">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            {telemetry.isListening && telemetry.phase !== 'idle' && (
+            {telemetry.isListening && telemetry.isSoundActive && (
               <span
-                className={`inline-block h-2 w-2 rounded-full shrink-0 ${
-                  telemetry.phase === 'drawing'
-                    ? 'bg-emerald-600'
-                    : telemetry.phase === 'analyzing'
-                      ? 'bg-amber-500'
-                      : 'bg-zinc-900'
-                }`}
+                className="inline-block h-2 w-2 rounded-full bg-emerald-600 shrink-0"
                 aria-hidden="true"
               />
             )}
@@ -61,10 +50,7 @@ export function AcousticInspector({
           </div>
           <p className="mt-1 text-xs text-zinc-500 font-mono tabular-nums">
             {telemetry.lineCount} {telemetry.lineCount === 1 ? 'line' : 'lines'} ·{' '}
-            {BASE_LINE_WIDTH_PX} px
-            {telemetry.lastSpeechDurationSec > 0
-              ? ` · ${telemetry.lastSpeechDurationSec.toFixed(2)}s (${lastLengthPx} px)`
-              : ''}
+            {telemetry.currentWidthPx.toFixed(1)} px
           </p>
         </div>
 
@@ -73,11 +59,11 @@ export function AcousticInspector({
           title={`Current color: hsl(${telemetry.hue}, 86%, ${telemetry.lightness}%)`}
         >
           <span
-            className="block rounded-full transition-colors duration-100"
+            className="block rounded-full transition-all duration-100"
             style={{
               backgroundColor: currentColor,
-              width: '12px',
-              height: '12px',
+              width: `${Math.max(3, Math.min(26, telemetry.currentWidthPx * 1.4))}px`,
+              height: `${Math.max(3, Math.min(26, telemetry.currentWidthPx * 1.4))}px`,
             }}
           />
         </div>
@@ -134,17 +120,52 @@ export function AcousticInspector({
         </div>
       </div>
 
-      {/* Words -> Line direction */}
+      {/* Vowels -> Line direction */}
       <div className="pt-4 border-t border-zinc-100">
         <AcousticCompass
-          activeWord={telemetry.activeWord}
-          activeWordCategory={telemetry.activeWordCategory}
-          phase={telemetry.phase}
-          lastSpeechDurationSec={telemetry.lastSpeechDurationSec}
+          activeVowel={telemetry.vowel}
           travelDx={telemetry.travelDx}
           travelDy={telemetry.travelDy}
           isSpiraling={telemetry.isSpiraling}
+          isSoundActive={telemetry.isSoundActive}
         />
+      </div>
+
+      {/* Consonants -> Thickness pulse */}
+      <div className="pt-4 border-t border-zinc-100">
+        <div className="flex items-baseline justify-between mb-2.5">
+          <span className="text-xs font-medium text-zinc-500">Consonant → Thickness</span>
+          <span className="font-mono text-xs font-medium text-zinc-900 tabular-nums">
+            Base {BASE_LINE_WIDTH_PX} px
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {CONSONANT_EFFECT_SPECS.map((spec) => {
+            const active =
+              telemetry.isSoundActive && telemetry.consonantCategory === spec.id;
+            return (
+              <div
+                key={spec.id}
+                className={`rounded-lg border px-2 py-2 transition-colors duration-150 ${
+                  active
+                    ? 'border-zinc-900 bg-zinc-900 text-white'
+                    : 'border-zinc-200/80 bg-white text-zinc-600'
+                }`}
+              >
+                <div className="text-[11px] font-semibold leading-tight truncate">
+                  {spec.label}
+                </div>
+                <div
+                  className={`mt-1 font-mono text-[11px] tabular-nums ${
+                    active ? 'text-zinc-200' : 'text-zinc-500'
+                  }`}
+                >
+                  {spec.widthPx} px
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* Calibration Sliders */}
@@ -152,12 +173,9 @@ export function AcousticInspector({
         <div>
           <div className="flex items-baseline justify-between mb-1.5">
             <label htmlFor="gate-slider" className="text-xs font-medium text-zinc-600">
-              Vocal gate threshold
+              Silence gate threshold
             </label>
-            <span className="font-mono text-xs text-zinc-900 tabular-nums">
-              {gateDb} dB
-              {telemetry.isListening ? ` · floor ${Math.round(telemetry.noiseFloorDb)} dB` : ''}
-            </span>
+            <span className="font-mono text-xs text-zinc-900 tabular-nums">{gateDb} dB</span>
           </div>
           <input
             id="gate-slider"
@@ -174,7 +192,7 @@ export function AcousticInspector({
         <div>
           <div className="flex items-baseline justify-between mb-1.5">
             <label htmlFor="speed-slider" className="text-xs font-medium text-zinc-600">
-              Length scale (px / sec)
+              Brush travel speed
             </label>
             <span className="font-mono text-xs text-zinc-900 tabular-nums">
               {speedPxPerSec} px/s
