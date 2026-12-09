@@ -1,99 +1,63 @@
 import {
-  ColorSample,
-  PITCH_MAX_HZ,
-  PITCH_MIN_HZ,
-  pitchToHue,
-  volumeToLightness,
+  CompletedNoteSegment,
+  DEFAULT_LINE_WIDTH_PX,
+  NOTE_MAP,
+  NoteDirectionId,
+  matchMusicalNote,
+  syllablesToHue,
+  volumeToWidthPx,
 } from './voiceMappings';
 
-export interface CompletedUtterance {
-  wavBase64: string;
+interface RecordedNoteFrame {
+  widthPx: number;
+  noteId: NoteDirectionId;
+  accuracyPct: number;
+  isAccurate: boolean;
+  timestampMs: number;
+}
+
+export interface CompletedSound {
+  accepted: boolean;
+  segments: CompletedNoteSegment[];
+  noteSequence: NoteDirectionId[];
+  peakAccuracyPct: number;
+  syllableCount: number;
+  hue: number;
   durationSec: number;
-  colorSamples: ColorSample[];
 }
 
 export interface AnalyzerSample {
   isSoundActive: boolean;
   justStartedLine: boolean;
   justEndedLine: boolean;
-  completedUtterance: CompletedUtterance | null;
+  completedSound: CompletedSound | null;
   db: number;
   noiseFloorDb: number;
   volumeNorm: number;
-  lightness: number;
+  widthPx: number;
   pitchHz: number;
+  noteId: NoteDirectionId;
+  targetHz: number;
+  detectedOctave: number;
+  scaleSemitonesFromA: number;
+  centsOff: number;
+  accuracyPct: number;
+  isPitchAccurate: boolean;
+  liveNoteSequence: NoteDirectionId[];
+  syllableCount: number;
   hue: number;
+  syllableColorName: string;
 }
 
-const TARGET_WAV_SAMPLE_RATE = 16000;
-const MAX_RECORDING_SECONDS = 12;
-
-function downsampleTo16k(input: Float32Array, sourceRate: number): Float32Array {
-  if (sourceRate === TARGET_WAV_SAMPLE_RATE) {
-    return input;
-  }
-  const ratio = sourceRate / TARGET_WAV_SAMPLE_RATE;
-  const newLength = Math.max(1, Math.floor(input.length / ratio));
-  const result = new Float32Array(newLength);
-  for (let i = 0; i < newLength; i++) {
-    const srcIdx = i * ratio;
-    const idx0 = Math.floor(srcIdx);
-    const idx1 = Math.min(input.length - 1, idx0 + 1);
-    const frac = srcIdx - idx0;
-    result[i] = input[idx0] * (1 - frac) + input[idx1] * frac;
-  }
-  return result;
-}
-
-function encodeWavBase64(samples16k: Float32Array): string {
-  const numSamples = samples16k.length;
-  const dataSize = numSamples * 2;
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-
-  const writeAscii = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeAscii(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // PCM format
-  view.setUint16(22, 1, true); // mono
-  view.setUint32(24, TARGET_WAV_SAMPLE_RATE, true);
-  view.setUint32(28, TARGET_WAV_SAMPLE_RATE * 2, true);
-  view.setUint16(32, 2, true); // block align
-  view.setUint16(34, 16, true); // bits per sample
-  writeAscii(36, 'data');
-  view.setUint32(40, dataSize, true);
-
-  let offset = 44;
-  for (let i = 0; i < numSamples; i++) {
-    const s = Math.max(-1, Math.min(1, samples16k[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    offset += 2;
-  }
-
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
+const MIN_YIN_HZ = 82; // E2
+const MAX_YIN_HZ = 900; // A5
+const MIN_SEGMENT_FRAMES = 3;
+const MIN_SEGMENT_SPAN_MS = 55;
 
 export class VoiceAnalyzer {
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
-  private processor: ScriptProcessorNode | null = null;
-  private muteGain: GainNode | null = null;
   private stream: MediaStream | null = null;
 
   private timeData: Float32Array<ArrayBuffer> = new Float32Array(0);
@@ -101,33 +65,41 @@ export class VoiceAnalyzer {
   private yinBuffer: Float32Array = new Float32Array(0);
 
   private gateDb = -44;
-  // Wait 340 ms of silence after vocal activity so intra-word pauses don't cut a word early
-  private silenceHoldMs = 340;
+  // Wait 460 ms of silence after vocal activity before concluding the phrase finished
+  private silenceHoldMs = 460;
+  private minInterSyllableMs = 110;
 
   private isSoundActive = false;
-  private utteranceStartMs = 0;
+  private soundStartMs = 0;
   private lastSoundTimeMs = 0;
   private consecutiveVocalFrames = 0;
+  private silentFramesSinceSyllable = 0;
+
+  // Syllable detection -> Hue
+  private syllableCount = 0;
+  private lastSyllableTimeMs = 0;
+  private syllablePeakDb = -60;
+  private syllableDipDb = -60;
+  private sawEnvelopeDip = false;
+  private sawGapDip = false;
 
   private smoothedDb = -60;
   private noiseFloorDb = -58;
   private calibrationFrames = 0;
-  private smoothedPitchHz = 185;
+  private smoothedPitchHz = 261.63; // C4 default
   private pitchHistory: number[] = [];
-  private prevDb = -60;
 
-  // PCM audio capture for completed utterance transcription
-  private preRollChunks: Float32Array[] = [];
-  private recordedPcmChunks: Float32Array[] = [];
-  private recordedSamplesCount = 0;
-  private colorSamples: ColorSample[] = [];
+  private recordedFrames: RecordedNoteFrame[] = [];
+  private liveCandidateNoteId: NoteDirectionId | null = null;
+  private liveCandidateCount = 0;
+  private liveNoteSequence: NoteDirectionId[] = [];
 
-  async start(): Promise<MediaStream> {
+  async start(): Promise<void> {
     if (this.audioCtx && this.stream) {
       if (this.audioCtx.state === 'suspended') {
         await this.audioCtx.resume();
       }
-      return this.stream;
+      return;
     }
 
     const constraints: MediaStreamConstraints = {
@@ -149,62 +121,19 @@ export class VoiceAnalyzer {
 
     this.analyser = this.audioCtx.createAnalyser();
     this.analyser.fftSize = 4096;
-    this.analyser.smoothingTimeConstant = 0.4;
+    this.analyser.smoothingTimeConstant = 0.35;
 
     this.source = this.audioCtx.createMediaStreamSource(this.stream);
     this.source.connect(this.analyser);
-
-    // Capture raw PCM chunks continuously with a ~250ms circular pre-roll
-    this.processor = this.audioCtx.createScriptProcessor(2048, 1, 1);
-    this.muteGain = this.audioCtx.createGain();
-    this.muteGain.gain.value = 0;
-
-    const maxPreRollChunks = Math.max(
-      2,
-      Math.ceil((0.25 * this.audioCtx.sampleRate) / 2048)
-    );
-    const maxRecordingSamples = MAX_RECORDING_SECONDS * this.audioCtx.sampleRate;
-
-    this.processor.onaudioprocess = (event) => {
-      const channelData = event.inputBuffer.getChannelData(0);
-      const copy = new Float32Array(channelData.length);
-      copy.set(channelData);
-
-      if (this.isSoundActive) {
-        if (this.recordedSamplesCount < maxRecordingSamples) {
-          this.recordedPcmChunks.push(copy);
-          this.recordedSamplesCount += copy.length;
-        }
-      } else {
-        this.preRollChunks.push(copy);
-        if (this.preRollChunks.length > maxPreRollChunks) {
-          this.preRollChunks.shift();
-        }
-      }
-    };
-
-    this.source.connect(this.processor);
-    this.processor.connect(this.muteGain);
-    this.muteGain.connect(this.audioCtx.destination);
 
     this.timeData = new Float32Array(this.analyser.fftSize);
     this.freqDbData = new Float32Array(this.analyser.frequencyBinCount);
     this.yinBuffer = new Float32Array(Math.floor(this.analyser.fftSize / 2));
 
     this.resetTracking();
-    return this.stream;
   }
 
   stop(): void {
-    if (this.processor) {
-      this.processor.onaudioprocess = null;
-      this.processor.disconnect();
-      this.processor = null;
-    }
-    if (this.muteGain) {
-      this.muteGain.disconnect();
-      this.muteGain = null;
-    }
     if (this.source) {
       this.source.disconnect();
       this.source = null;
@@ -226,19 +155,25 @@ export class VoiceAnalyzer {
 
   private resetTracking(): void {
     this.isSoundActive = false;
-    this.utteranceStartMs = 0;
-    this.consecutiveVocalFrames = 0;
+    this.soundStartMs = 0;
     this.lastSoundTimeMs = 0;
+    this.consecutiveVocalFrames = 0;
+    this.silentFramesSinceSyllable = 0;
+    this.syllableCount = 0;
+    this.lastSyllableTimeMs = 0;
+    this.syllablePeakDb = -60;
+    this.syllableDipDb = -60;
+    this.sawEnvelopeDip = false;
+    this.sawGapDip = false;
     this.smoothedDb = -60;
     this.noiseFloorDb = -58;
     this.calibrationFrames = 0;
-    this.smoothedPitchHz = 185;
+    this.smoothedPitchHz = 261.63;
     this.pitchHistory = [];
-    this.prevDb = -60;
-    this.preRollChunks = [];
-    this.recordedPcmChunks = [];
-    this.recordedSamplesCount = 0;
-    this.colorSamples = [];
+    this.recordedFrames = [];
+    this.liveCandidateNoteId = null;
+    this.liveCandidateCount = 0;
+    this.liveNoteSequence = [];
   }
 
   setGateDb(gateDb: number): void {
@@ -255,17 +190,29 @@ export class VoiceAnalyzer {
 
   analyze(nowMs: number): AnalyzerSample {
     if (!this.analyser || !this.audioCtx) {
+      const match = matchMusicalNote(this.smoothedPitchHz);
+      const hueInfo = syllablesToHue(1);
       return {
         isSoundActive: false,
         justStartedLine: false,
         justEndedLine: false,
-        completedUtterance: null,
+        completedSound: null,
         db: -60,
         noiseFloorDb: this.noiseFloorDb,
         volumeNorm: 0,
-        lightness: 14,
+        widthPx: DEFAULT_LINE_WIDTH_PX,
         pitchHz: this.smoothedPitchHz,
-        hue: pitchToHue(this.smoothedPitchHz),
+        noteId: match.note.id,
+        targetHz: match.targetHzInOctave,
+        detectedOctave: match.detectedOctave,
+        scaleSemitonesFromA: match.scaleSemitonesFromA,
+        centsOff: match.centsOff,
+        accuracyPct: 0,
+        isPitchAccurate: false,
+        liveNoteSequence: [],
+        syllableCount: 0,
+        hue: hueInfo.hue,
+        syllableColorName: hueInfo.colorName,
       };
     }
 
@@ -275,7 +222,7 @@ export class VoiceAnalyzer {
     const sampleRate = this.audioCtx.sampleRate;
     const n = this.timeData.length;
 
-    // 1. Raw RMS -> dBFS and Zero-Crossing Rate
+    // 1. RMS -> dBFS and Zero-Crossing Rate
     let sumSq = 0;
     let zeroCrossings = 0;
     let prevSample = this.timeData[0];
@@ -291,24 +238,24 @@ export class VoiceAnalyzer {
     const rawDb = 20 * Math.log10(Math.max(rms, 1e-6));
     const zcr = zeroCrossings / n;
 
-    // 2. Spectral band analysis to isolate vocal energy (110..7200 Hz) from low rumble/AC hum (<95 Hz)
+    // 2. Spectral band isolation (ignore <95 Hz mains/room rumble)
     const binHz = sampleRate / this.analyser.fftSize;
-    const spectral = this.computeSpectral(binHz);
+    const spectral = this.computeSpectralFeatures(binHz);
     const effectiveVocalDb = rawDb + 10 * Math.log10(Math.max(1e-4, spectral.vocalShare));
 
-    const dbAlpha = effectiveVocalDb > this.smoothedDb ? 0.48 : 0.25;
+    const dbAlpha = effectiveVocalDb > this.smoothedDb ? 0.52 : 0.28;
     this.smoothedDb = this.smoothedDb + (effectiveVocalDb - this.smoothedDb) * dbAlpha;
 
-    // 3. Pitch detection via YIN autocorrelation (restricted to 78..380 Hz so 50/60 Hz mains hum is ignored)
+    // 3. Pitch detection via YIN across E2..A5 (82..900 Hz)
     const pitchResult = this.detectPitchYIN(sampleRate);
     const isPitchedVoice =
-      pitchResult.confidence >= 0.56 &&
-      pitchResult.hz >= 78 &&
-      pitchResult.hz <= 380 &&
-      spectral.vocalCoreShare >= 0.32 &&
-      spectral.flatness < 0.4;
+      pitchResult.confidence >= 0.54 &&
+      pitchResult.hz >= MIN_YIN_HZ &&
+      pitchResult.hz <= MAX_YIN_HZ &&
+      spectral.voicedBandRatio >= 0.26 &&
+      spectral.flatness < 0.45;
 
-    // 4. Adaptive ambient noise floor tracking (only updates when not clearly voiced)
+    // 4. Adaptive ambient noise floor tracking
     this.calibrationFrames++;
     if (this.calibrationFrames <= 10 && !isPitchedVoice) {
       this.noiseFloorDb =
@@ -324,48 +271,97 @@ export class VoiceAnalyzer {
     }
     this.noiseFloorDb = Math.max(-75, Math.min(-24, this.noiseFloorDb));
 
-    // 5. Vocal Activity Detection (ignore background noise)
-    const deltaDb = effectiveVocalDb - this.prevDb;
+    // 5. Vocal activity + Syllable counter
     const voicedThreshold = Math.max(this.gateDb, this.noiseFloorDb + 4.5);
-    const speechBurstThreshold = Math.max(this.gateDb + 4, this.noiseFloorDb + 9.5);
+    const consonantThreshold = Math.max(this.gateDb + 4, this.noiseFloorDb + 8.5);
+    const isPitchedFrame = isPitchedVoice && effectiveVocalDb >= voicedThreshold;
+    const isSyllableArticulation =
+      this.isSoundActive &&
+      effectiveVocalDb >= consonantThreshold &&
+      spectral.vocalShare >= 0.6 &&
+      (spectral.rBand3 + spectral.rBand4 > 0.28 || zcr > 0.15);
 
-    const isSpeechEnergy =
-      effectiveVocalDb >= speechBurstThreshold &&
-      spectral.vocalShare >= 0.65 &&
-      (this.isSoundActive
-        ? spectral.speechHighShare > 0.26 || deltaDb > 6.5
-        : (spectral.speechHighShare > 0.36 && zcr > 0.14) || deltaDb > 9.0);
-
-    const isVocalFrame =
-      (isPitchedVoice && effectiveVocalDb >= voicedThreshold) || isSpeechEnergy;
+    const isVocalActivity = isPitchedFrame || isSyllableArticulation;
 
     let justStartedLine = false;
     let justEndedLine = false;
-    let completedUtterance: CompletedUtterance | null = null;
+    let completedSound: CompletedSound | null = null;
 
-    if (isVocalFrame) {
+    if (isVocalActivity) {
       this.lastSoundTimeMs = nowMs;
       this.consecutiveVocalFrames++;
-      const strongVocalStart = isPitchedVoice && effectiveVocalDb >= voicedThreshold + 5;
+      const strongVocalStart = isPitchedFrame && effectiveVocalDb >= voicedThreshold + 5;
+
       if (
         !this.isSoundActive &&
+        isPitchedFrame &&
         this.calibrationFrames > 6 &&
-        (this.consecutiveVocalFrames >= 3 || (strongVocalStart && this.consecutiveVocalFrames >= 2))
+        (this.consecutiveVocalFrames >= 2 || strongVocalStart)
       ) {
         this.isSoundActive = true;
-        this.utteranceStartMs = nowMs;
+        this.soundStartMs = nowMs;
         justStartedLine = true;
+        this.syllableCount = 1;
+        this.lastSyllableTimeMs = nowMs;
+        this.syllablePeakDb = effectiveVocalDb;
+        this.syllableDipDb = effectiveVocalDb;
+        this.sawEnvelopeDip = false;
+        this.sawGapDip = false;
+        this.silentFramesSinceSyllable = 0;
+        this.recordedFrames = [];
+        this.liveCandidateNoteId = null;
+        this.liveCandidateCount = 0;
+        this.liveNoteSequence = [];
+        this.smoothedPitchHz = pitchResult.hz;
+        this.pitchHistory = [pitchResult.hz];
+      } else if (this.isSoundActive) {
+        if (effectiveVocalDb > this.syllablePeakDb) {
+          this.syllablePeakDb = effectiveVocalDb;
+        }
 
-        this.recordedPcmChunks = [...this.preRollChunks];
-        this.recordedSamplesCount = this.recordedPcmChunks.reduce((acc, c) => acc + c.length, 0);
-        this.preRollChunks = [];
-        this.colorSamples = [];
+        if (this.syllablePeakDb - effectiveVocalDb >= 4.0) {
+          this.sawEnvelopeDip = true;
+          if (effectiveVocalDb < this.syllableDipDb) {
+            this.syllableDipDb = effectiveVocalDb;
+          }
+        } else if (!this.sawEnvelopeDip) {
+          this.syllableDipDb = effectiveVocalDb;
+        }
+
+        const reboundedFromEnvelope =
+          this.sawEnvelopeDip && effectiveVocalDb >= this.syllableDipDb + 3.2;
+        const reboundedFromGap = this.sawGapDip;
+
+        if (
+          (reboundedFromGap || reboundedFromEnvelope) &&
+          nowMs - this.lastSyllableTimeMs >= this.minInterSyllableMs
+        ) {
+          this.syllableCount += 1;
+          this.lastSyllableTimeMs = nowMs;
+          this.syllablePeakDb = effectiveVocalDb;
+          this.syllableDipDb = effectiveVocalDb;
+          this.sawEnvelopeDip = false;
+          this.sawGapDip = false;
+          this.silentFramesSinceSyllable = 0;
+        }
+
+        this.silentFramesSinceSyllable = 0;
       }
     } else {
       this.consecutiveVocalFrames = 0;
-      if (this.isSoundActive && nowMs - this.lastSoundTimeMs >= this.silenceHoldMs) {
-        this.isSoundActive = false;
-        justEndedLine = true;
+
+      if (this.isSoundActive) {
+        this.silentFramesSinceSyllable++;
+        if (this.silentFramesSinceSyllable >= 2) {
+          this.sawGapDip = true;
+        }
+        if (nowMs - this.lastSoundTimeMs >= this.silenceHoldMs) {
+          this.isSoundActive = false;
+          justEndedLine = true;
+          this.sawGapDip = false;
+          this.sawEnvelopeDip = false;
+          this.silentFramesSinceSyllable = 0;
+        }
       }
     }
 
@@ -374,102 +370,215 @@ export class VoiceAnalyzer {
     const volumeNorm = this.isSoundActive
       ? Math.max(0, Math.min(1, (this.smoothedDb - activeFloor) / Math.max(12, maxDb - activeFloor)))
       : 0;
-    const lightness = volumeToLightness(volumeNorm);
+    const widthPx = volumeToWidthPx(volumeNorm);
 
-    if (isVocalFrame && isPitchedVoice && pitchResult.hz > 0) {
+    // 6. Pitch smoothing: gentle stability on steady notes, fast snap on intentional note changes
+    if (isPitchedFrame && pitchResult.hz > 0 && !justStartedLine) {
       this.pitchHistory.push(pitchResult.hz);
       if (this.pitchHistory.length > 3) {
         this.pitchHistory.shift();
       }
       const sorted = [...this.pitchHistory].sort((a, b) => a - b);
       const medianHz = sorted[Math.floor(sorted.length / 2)];
-      const ratio = medianHz / this.smoothedPitchHz;
-      const targetHz =
-        ratio > 1.85 && ratio < 2.15
-          ? medianHz / 2
-          : ratio > 0.45 && ratio < 0.55
-            ? medianHz * 2
-            : medianHz;
-      this.smoothedPitchHz += (targetHz - this.smoothedPitchHz) * 0.28;
-      this.smoothedPitchHz = Math.max(
-        PITCH_MIN_HZ - 60,
-        Math.min(PITCH_MAX_HZ + 90, this.smoothedPitchHz)
-      );
+      const jumpCents = Math.abs(1200 * Math.log2(medianHz / Math.max(40, this.smoothedPitchHz)));
+      const blend = jumpCents > 35 ? 0.85 : 0.38;
+      this.smoothedPitchHz += (medianHz - this.smoothedPitchHz) * blend;
+      this.smoothedPitchHz = Math.max(MIN_YIN_HZ, Math.min(MAX_YIN_HZ, this.smoothedPitchHz));
     }
 
-    const hue = pitchToHue(this.smoothedPitchHz);
-    this.prevDb = effectiveVocalDb;
+    const noteMatch = matchMusicalNote(this.smoothedPitchHz);
+    const hueInfo = syllablesToHue(Math.max(1, this.syllableCount));
 
-    if (this.isSoundActive && (isVocalFrame || this.colorSamples.length === 0)) {
-      this.colorSamples.push({ hue, lightness });
+    if (this.isSoundActive && isPitchedFrame) {
+      this.recordedFrames.push({
+        widthPx,
+        noteId: noteMatch.note.id,
+        accuracyPct: noteMatch.accuracyPct,
+        isAccurate: noteMatch.isAccurate,
+        timestampMs: nowMs,
+      });
+
+      if (noteMatch.isAccurate) {
+        if (this.liveCandidateNoteId === noteMatch.note.id) {
+          this.liveCandidateCount += 1;
+        } else {
+          this.liveCandidateNoteId = noteMatch.note.id;
+          this.liveCandidateCount = 1;
+        }
+        if (
+          this.liveCandidateCount >= MIN_SEGMENT_FRAMES &&
+          this.liveNoteSequence[this.liveNoteSequence.length - 1] !== noteMatch.note.id
+        ) {
+          this.liveNoteSequence.push(noteMatch.note.id);
+        }
+      }
     }
 
     if (justEndedLine) {
-      completedUtterance = this.finalizeUtterance(sampleRate);
+      completedSound = this.finalizeSound(Math.max(1, this.syllableCount), hueInfo.hue);
+      this.recordedFrames = [];
+      this.liveCandidateNoteId = null;
+      this.liveCandidateCount = 0;
+      this.liveNoteSequence = [];
     }
 
     return {
       isSoundActive: this.isSoundActive,
       justStartedLine,
       justEndedLine,
-      completedUtterance,
+      completedSound,
       db: this.smoothedDb,
       noiseFloorDb: this.noiseFloorDb,
       volumeNorm,
-      lightness,
+      widthPx,
       pitchHz: this.smoothedPitchHz,
-      hue,
+      noteId: noteMatch.note.id,
+      targetHz: noteMatch.targetHzInOctave,
+      detectedOctave: noteMatch.detectedOctave,
+      scaleSemitonesFromA: noteMatch.scaleSemitonesFromA,
+      centsOff: noteMatch.centsOff,
+      accuracyPct: isPitchedFrame || this.isSoundActive ? noteMatch.accuracyPct : 0,
+      isPitchAccurate: (isPitchedFrame || this.isSoundActive) && noteMatch.isAccurate,
+      liveNoteSequence: [...this.liveNoteSequence],
+      syllableCount: this.syllableCount,
+      hue: hueInfo.hue,
+      syllableColorName: hueInfo.colorName,
     };
   }
 
-  private finalizeUtterance(sampleRate: number): CompletedUtterance | null {
-    const chunks = this.recordedPcmChunks;
-    const totalSamples = this.recordedSamplesCount;
-    const colorSamples =
-      this.colorSamples.length > 0
-        ? [...this.colorSamples]
-        : [{ hue: pitchToHue(this.smoothedPitchHz), lightness: 48 }];
+  private finalizeSound(syllableCount: number, syllableHue: number): CompletedSound {
+    const frames = this.recordedFrames;
+    const activeDurationMs = Math.max(140, this.lastSoundTimeMs - this.soundStartMs);
 
-    const activeVocalMs = Math.max(180, this.lastSoundTimeMs - this.utteranceStartMs);
-    const durationSec = Number((activeVocalMs / 1000).toFixed(2));
-
-    this.recordedPcmChunks = [];
-    this.recordedSamplesCount = 0;
-    this.colorSamples = [];
-
-    if (chunks.length === 0 || totalSamples === 0) {
-      return null;
+    if (frames.length === 0) {
+      return {
+        accepted: false,
+        segments: [],
+        noteSequence: ['A'],
+        peakAccuracyPct: 0,
+        syllableCount,
+        hue: syllableHue,
+        durationSec: Number((activeDurationMs / 1000).toFixed(2)),
+      };
     }
 
-    // Keep ~250ms pre-roll + active vocal duration + 90ms tail (discard remaining silence hold)
-    const maxKeepSamples = Math.min(
-      totalSamples,
-      Math.floor((0.25 + activeVocalMs / 1000 + 0.09) * sampleRate)
+    // Track overall peak/dominant note for helpful rejection feedback if nothing hits 95%
+    let overallPeakAcc = 0;
+    const totalCounts = new Map<NoteDirectionId, number>();
+    for (const f of frames) {
+      if (f.accuracyPct > overallPeakAcc) {
+        overallPeakAcc = f.accuracyPct;
+      }
+      totalCounts.set(f.noteId, (totalCounts.get(f.noteId) ?? 0) + 1);
+    }
+
+    let dominantNoteId: NoteDirectionId = frames[0].noteId;
+    let dominantCount = -1;
+    for (const [id, count] of totalCounts.entries()) {
+      if (count > dominantCount) {
+        dominantCount = count;
+        dominantNoteId = id;
+      }
+    }
+
+    // 1. Group contiguous 95%+ accurate frames into sequential note runs
+    const accurateFrames = frames.filter((f) => f.isAccurate);
+    const rawRuns: { noteId: NoteDirectionId; frames: RecordedNoteFrame[] }[] = [];
+
+    for (const frame of accurateFrames) {
+      const lastRun = rawRuns[rawRuns.length - 1];
+      if (lastRun && lastRun.noteId === frame.noteId) {
+        lastRun.frames.push(frame);
+      } else {
+        rawRuns.push({ noteId: frame.noteId, frames: [frame] });
+      }
+    }
+
+    // 2. Reject 1-2 frame pitch sweep artifacts, then merge adjacent identical notes
+    const stableRuns: { noteId: NoteDirectionId; frames: RecordedNoteFrame[] }[] = [];
+    for (const run of rawRuns) {
+      const spanMs =
+        run.frames.length >= 2
+          ? run.frames[run.frames.length - 1].timestampMs - run.frames[0].timestampMs
+          : 0;
+      if (run.frames.length < MIN_SEGMENT_FRAMES || spanMs < MIN_SEGMENT_SPAN_MS) {
+        continue;
+      }
+      const prev = stableRuns[stableRuns.length - 1];
+      if (prev && prev.noteId === run.noteId) {
+        prev.frames.push(...run.frames);
+      } else {
+        stableRuns.push({ noteId: run.noteId, frames: [...run.frames] });
+      }
+    }
+
+    if (stableRuns.length === 0) {
+      return {
+        accepted: false,
+        segments: [],
+        noteSequence: [dominantNoteId],
+        peakAccuracyPct: overallPeakAcc,
+        syllableCount,
+        hue: syllableHue,
+        durationSec: Number((activeDurationMs / 1000).toFixed(2)),
+      };
+    }
+
+    // 3. Build sequential directional stroke segments preserving each note's held duration & width contour
+    const segments: CompletedNoteSegment[] = stableRuns.map((run, idx) => {
+      const spec = NOTE_MAP[run.noteId];
+      const firstTs = run.frames[0].timestampMs;
+      const lastTs = run.frames[run.frames.length - 1].timestampMs;
+      const nextFirstTs =
+        idx < stableRuns.length - 1 ? stableRuns[idx + 1].frames[0].timestampMs : null;
+
+      // Include small legato transition gap (<140ms) up to next note so phrases sum naturally
+      const gapToNext =
+        nextFirstTs !== null && nextFirstTs - lastTs <= 140 ? nextFirstTs - lastTs : 18;
+      const segMs = Math.max(120, lastTs - firstTs + gapToNext);
+
+      return {
+        noteId: run.noteId,
+        dx: spec.dx,
+        dy: spec.dy,
+        durationSec: Number((segMs / 1000).toFixed(2)),
+        samples: run.frames.map((f) => ({
+          hue: syllableHue,
+          widthPx: f.widthPx,
+        })),
+      };
+    });
+
+    // If single segment matches >= 70% of active frames, align duration to active sound length
+    if (segments.length === 1 && stableRuns[0].frames.length / frames.length >= 0.7) {
+      segments[0].durationSec = Number((activeDurationMs / 1000).toFixed(2));
+    }
+
+    const totalDurationSec = Number(
+      segments.reduce((sum, seg) => sum + seg.durationSec, 0).toFixed(2)
     );
-    const merged = new Float32Array(maxKeepSamples);
-    let writeOffset = 0;
-    for (const chunk of chunks) {
-      if (writeOffset >= maxKeepSamples) break;
-      const toCopy = Math.min(chunk.length, maxKeepSamples - writeOffset);
-      merged.set(chunk.subarray(0, toCopy), writeOffset);
-      writeOffset += toCopy;
-    }
-
-    const samples16k = downsampleTo16k(merged, sampleRate);
-    const wavBase64 = encodeWavBase64(samples16k);
+    const acceptedPeakAcc = stableRuns.reduce(
+      (maxAcc, run) =>
+        run.frames.reduce((acc, f) => Math.max(acc, f.accuracyPct), maxAcc),
+      0
+    );
 
     return {
-      wavBase64,
-      durationSec,
-      colorSamples,
+      accepted: true,
+      segments,
+      noteSequence: segments.map((s) => s.noteId),
+      peakAccuracyPct: acceptedPeakAcc,
+      syllableCount,
+      hue: syllableHue,
+      durationSec: totalDurationSec,
     };
   }
 
   private detectPitchYIN(sampleRate: number): { hz: number; confidence: number } {
     const bufferSize = this.timeData.length;
     const halfSize = Math.floor(bufferSize / 2);
-    const minLag = Math.max(2, Math.floor(sampleRate / 380));
-    const maxLag = Math.min(halfSize - 2, Math.ceil(sampleRate / 78));
+    const minLag = Math.max(2, Math.floor(sampleRate / MAX_YIN_HZ));
+    const maxLag = Math.min(halfSize - 2, Math.ceil(sampleRate / MIN_YIN_HZ));
 
     const diff = this.yinBuffer;
     diff[0] = 0;
@@ -493,7 +602,7 @@ export class VoiceAnalyzer {
       diff[tau] = cmnd;
     }
 
-    const threshold = 0.28;
+    const threshold = 0.24;
     for (let tau = minLag + 1; tau < maxLag; tau++) {
       if (diff[tau] < threshold && diff[tau] <= diff[tau - 1] && diff[tau] < diff[tau + 1]) {
         bestTau = tau;
@@ -523,7 +632,7 @@ export class VoiceAnalyzer {
     return { hz, confidence };
   }
 
-  private computeSpectral(binHz: number) {
+  private computeSpectralFeatures(binHz: number) {
     const mag = new Float32Array(this.freqDbData.length);
     for (let i = 0; i < this.freqDbData.length; i++) {
       const db = Math.max(-100, this.freqDbData[i]);
@@ -541,9 +650,12 @@ export class VoiceAnalyzer {
     };
 
     const eRumble = bandEnergy(20, 95);
-    const eVocalCore = bandEnergy(110, 2600);
-    const eSpeechHigh = bandEnergy(2600, 7200);
-    const eTotal = eRumble + eVocalCore + eSpeechHigh + 1e-12;
+    const cBand1 = bandEnergy(100, 1100);
+    const cBand2 = bandEnergy(1100, 2600);
+    const cBand3 = bandEnergy(2600, 4400);
+    const cBand4 = bandEnergy(4400, 7800);
+    const eVocal = cBand1 + cBand2 + cBand3 + cBand4;
+    const eTotal = eRumble + eVocal + 1e-12;
 
     const sfmStart = Math.max(1, Math.floor(1500 / binHz));
     const sfmEnd = Math.min(mag.length - 1, Math.ceil(7500 / binHz));
@@ -561,9 +673,10 @@ export class VoiceAnalyzer {
     const flatness = arithMean > 0 ? geomMean / arithMean : 0;
 
     return {
-      vocalShare: (eVocalCore + eSpeechHigh) / eTotal,
-      vocalCoreShare: eVocalCore / eTotal,
-      speechHighShare: eSpeechHigh / eTotal,
+      vocalShare: eVocal / eTotal,
+      voicedBandRatio: (cBand1 + cBand2) / eTotal,
+      rBand3: cBand3 / eTotal,
+      rBand4: cBand4 / eTotal,
       flatness,
     };
   }

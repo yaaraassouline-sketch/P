@@ -1,6 +1,10 @@
 import {
-  BASE_LINE_WIDTH_PX,
-  WORD_DIRECTION_SPECS,
+  ACCURACY_THRESHOLD_PCT,
+  MAX_LINE_WIDTH_PX,
+  MIN_LINE_WIDTH_PX,
+  NOTE_SPECS,
+  STROKE_LIGHTNESS_PCT,
+  SYLLABLE_HUE_PALETTE,
 } from '../audio/voiceMappings';
 
 export function MappingGuide() {
@@ -11,14 +15,15 @@ export function MappingGuide() {
     >
       <div className="lg:col-span-4">
         <h2 className="text-2xl font-semibold tracking-tight text-zinc-900">
-          Voice-to-Canvas Grammar
+          Musical Pitch & Syllable Grammar
         </h2>
         <p className="mt-3 text-sm leading-relaxed text-zinc-600 max-w-sm">
-          The brush waits until you finish speaking each word, ignores background noise, and then
-          draws an unbroken{' '}
-          <span className="font-mono text-zinc-900 tabular-nums">{BASE_LINE_WIDTH_PX} px</span>{' '}
-          stroke whose length matches your speech duration. Each new stroke begins 5 px further in
-          the last used direction without erasing previous lines.
+          Notes A through E steer direction regardless of octave—stringing different notes into one
+          phrase paints a single connected line that turns with every note at{' '}
+          <span className="font-mono font-medium text-zinc-900 tabular-nums">
+            {ACCURACY_THRESHOLD_PCT}%+
+          </span>{' '}
+          accuracy.
         </p>
 
         <div id="how-to-paint" className="mt-8 pt-6 border-t border-zinc-200 space-y-4">
@@ -31,81 +36,92 @@ export function MappingGuide() {
             </li>
             <li>
               <span className="font-mono text-xs text-zinc-400 mr-2 tabular-nums">02.</span>
-              Speak a Hebrew animal, furniture/appliance, compliment, insult, or pronoun, then pause
-              briefly so the brush recognizes the word and draws its duration-matched stroke.
+              Sing or play a single note or a sequence of notes from{' '}
+              <span className="font-mono text-zinc-900">A</span> to{' '}
+              <span className="font-mono text-zinc-900">E</span> inside the green{' '}
+              <span className="font-medium text-emerald-700">
+                {ACCURACY_THRESHOLD_PCT}%+ Paint Zone
+              </span>
+              , then pause so the connected path paints.
             </li>
             <li>
               <span className="font-mono text-xs text-zinc-400 mr-2 tabular-nums">03.</span>
-              Modulate your vocal pitch (140–230 Hz) to shift hue from red to purple and change
-              volume to shift lightness from dark to light.
+              Pulse 1–7+ syllables (like &ldquo;la&rdquo; vs &ldquo;la-la-la&rdquo;) to pick color
+              and adjust loudness for{' '}
+              <span className="font-mono text-zinc-900 tabular-nums">
+                {MIN_LINE_WIDTH_PX}–{MAX_LINE_WIDTH_PX} px
+              </span>{' '}
+              width.
             </li>
           </ol>
         </div>
       </div>
 
       <div className="lg:col-span-8 space-y-10">
-        {/* Color: Pitch & Volume */}
+        {/* Syllables -> Hue & Volume -> Line width */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
           <div>
-            <h3 className="text-sm font-semibold text-zinc-900">Pitch controls hue</h3>
+            <h3 className="text-sm font-semibold text-zinc-900">Syllables control hue</h3>
             <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
-              Fundamental vocal frequency between{' '}
-              <span className="font-mono text-zinc-900 tabular-nums">140 Hz</span> and{' '}
-              <span className="font-mono text-zinc-900 tabular-nums">230 Hz</span> sweeps across the
-              spectrum from deep red through yellow, green, cyan, and blue to purple.
+              Each vocal syllable in your phrase steps cleanly around the color spectrum—from{' '}
+              <span className="font-medium text-zinc-900">Red</span> (1 syllable) through Gold,
+              Emerald, Cyan, Blue, and Violet to Magenta (7+).
             </p>
-            <div
-              className="mt-3 h-2.5 w-full rounded-sm"
-              style={{
-                background:
-                  'linear-gradient(90deg, hsl(0,86%,50%) 0%, hsl(45,86%,50%) 16%, hsl(100,86%,46%) 36%, hsl(175,86%,45%) 62%, hsl(230,86%,54%) 82%, hsl(280,86%,52%) 100%)',
-              }}
-            />
+            <div className="mt-3 grid grid-cols-7 gap-1.5">
+              {SYLLABLE_HUE_PALETTE.map((stop) => (
+                <div key={stop.syllables} className="text-center">
+                  <div
+                    className="h-3 rounded-xs"
+                    style={{
+                      backgroundColor: `hsl(${stop.hue}, 86%, ${STROKE_LIGHTNESS_PCT}%)`,
+                    }}
+                  />
+                  <div className="mt-1 font-mono text-[10px] text-zinc-500 tabular-nums">
+                    {stop.badge}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
 
           <div>
-            <h3 className="text-sm font-semibold text-zinc-900">Volume controls lightness</h3>
+            <h3 className="text-sm font-semibold text-zinc-900">Volume controls line width</h3>
             <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
-              Soft whispers and gentle hums lay down dark, saturated tones. Projecting louder
-              lifts the stroke into bright, luminous highlights.
+              Quiet sounds draw fine{' '}
+              <span className="font-mono text-zinc-900 tabular-nums">{MIN_LINE_WIDTH_PX} px</span>{' '}
+              lines, while louder projection widens strokes smoothly up to{' '}
+              <span className="font-mono text-zinc-900 tabular-nums">{MAX_LINE_WIDTH_PX} px</span>.
             </p>
-            <div
-              className="mt-3 h-2.5 w-full rounded-sm border border-zinc-200"
-              style={{
-                background: `linear-gradient(90deg, hsl(210,80%,14%) 0%, hsl(210,80%,48%) 50%, hsl(210,80%,82%) 100%)`,
-              }}
-            />
+            <svg viewBox="0 0 240 20" className="mt-3 w-full h-4" aria-hidden="true">
+              <polygon points="0,9.2 240,2 240,18 0,10.8" fill="#18181B" />
+            </svg>
           </div>
         </div>
 
-        {/* Words: Line Direction */}
+        {/* Chromatic Notes A..E -> 8-Way Directions */}
         <div className="pt-8 border-t border-zinc-200">
           <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 mb-4">
             <h3 className="text-sm font-semibold text-zinc-900">
-              Hebrew words control direction
+              Notes A–E &amp; sequences control direction (any octave · {ACCURACY_THRESHOLD_PCT}%+ required)
             </h3>
             <span className="text-xs text-zinc-500">
-              Linear strokes continue straight and bounce at a 90° angle off canvas edges
+              Strokes bend per note and bounce at 90° off canvas edges
             </span>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-            {WORD_DIRECTION_SPECS.map((w) => (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {NOTE_SPECS.map((n) => (
               <div
-                key={w.id}
-                className="rounded-xl border border-zinc-200 bg-white p-4 flex flex-col justify-between"
+                key={n.id}
+                className="rounded-xl border border-zinc-200 bg-white p-3.5 flex flex-col justify-between"
               >
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-sm font-semibold text-zinc-900 leading-snug">
-                    {w.label}
-                  </span>
+                  <span className="font-mono text-sm font-semibold text-zinc-900">{n.id}</span>
                   <span className="font-mono text-base text-zinc-900 shrink-0" aria-hidden="true">
-                    {w.arrow}
+                    {n.arrow}
                   </span>
                 </div>
-                <div className="mt-3 text-xs font-medium text-zinc-800">{w.directionLabel}</div>
-                <div dir="rtl" className="mt-1 text-xs text-zinc-500">
-                  {w.examples}
-                </div>
+                <div className="mt-2 text-xs font-medium text-zinc-800">{n.directionLabel}</div>
+                <div className="mt-1 text-[11px] text-zinc-500">Any octave</div>
               </div>
             ))}
           </div>

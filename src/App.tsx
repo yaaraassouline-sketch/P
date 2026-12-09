@@ -1,14 +1,16 @@
 import { Download, Mic, MicOff, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { analyzeCompletedSpeech } from './audio/speechApiClient';
-import { CompletedUtterance, VoiceAnalyzer } from './audio/voiceAnalyzer';
+import { CompletedSound, VoiceAnalyzer } from './audio/voiceAnalyzer';
 import {
-  BASE_LINE_WIDTH_PX,
-  ColorSample,
-  SpeechPhase,
-  WORD_DIRECTION_MAP,
+  ACCURACY_THRESHOLD_PCT,
+  DEFAULT_LINE_WIDTH_PX,
+  NOTE_MAP,
+  NoteDirectionId,
+  STROKE_LIGHTNESS_PCT,
+  StrokePhase,
+  StrokeSample,
   VoiceTelemetry,
-  WordCategory,
+  syllablesToHue,
 } from './audio/voiceMappings';
 import {
   CANVAS_HEIGHT,
@@ -29,41 +31,50 @@ const INITIAL_TELEMETRY: VoiceTelemetry = {
   db: -60,
   noiseFloorDb: -58,
   volumeNorm: 0,
-  lightness: 14,
-  pitchHz: 185,
-  hue: 140,
-  activeWord: '',
-  activeWordCategory: 'none',
-  lastSpeechDurationSec: 0,
-  travelDx: 1,
-  travelDy: 0,
-  isSpiraling: false,
+  widthPx: DEFAULT_LINE_WIDTH_PX,
+  pitchHz: NOTE_MAP['A'].baseA4RefHz,
+  noteId: 'A',
+  targetHz: NOTE_MAP['A'].baseA4RefHz,
+  detectedOctave: 4,
+  scaleSemitonesFromA: 0,
+  centsOff: 0,
+  accuracyPct: 0,
+  isPitchAccurate: false,
+  liveNoteSequence: [],
+  syllableCount: 0,
+  hue: 6,
+  syllableColorName: 'Red',
+  lastSoundDurationSec: 0,
+  lastAttemptAccepted: null,
+  lastAttemptAccuracyPct: 0,
+  lastAttemptNotes: ['A'],
+  travelDx: 0,
+  travelDy: -1,
   lineCount: 0,
 };
 
-interface SpiralState {
-  active: boolean;
-  centerX: number;
-  centerY: number;
-  angle: number;
-  radius: number;
-  expanding: boolean;
-}
-
-interface StrokeAnimationJob {
-  totalLengthPx: number;
-  durationSec: number;
-  colorSamples: ColorSample[];
-  mode: 'linear' | 'spiral';
+interface StrokeSegmentJob {
+  noteId: NoteDirectionId;
   dx: number;
   dy: number;
+  lengthPx: number;
+  samples: StrokeSample[];
 }
 
-interface ActiveStrokeState extends StrokeAnimationJob {
+interface StrokeJob {
+  totalLengthPx: number;
+  durationSec: number;
+  syllableCount: number;
+  hue: number;
+  segments: StrokeSegmentJob[];
+}
+
+interface ActiveStrokeState extends StrokeJob {
   drawnPx: number;
+  segmentIdx: number;
+  segmentDrawnPx: number;
 }
 
-const CONSTANT_RADIUS = BASE_LINE_WIDTH_PX / 2;
 const EDGE_PAD = 6;
 
 function clampPoint(x: number, y: number): { x: number; y: number } {
@@ -91,29 +102,19 @@ export default function App() {
   const lineCountRef = useRef(0);
   const currentPointRef = useRef<StrokePoint | null>(null);
   const lastEndPointRef = useRef<{ x: number; y: number } | null>(null);
-  const lastDirUsedRef = useRef<{ dx: number; dy: number }>({ dx: 1, dy: 0 });
-  const travelDirRef = useRef<{ dx: number; dy: number }>({ dx: 1, dy: 0 });
-  const pendingModeRef = useRef<'linear' | 'spiral'>('linear');
-  const activeWordRef = useRef<string>('');
-  const activeWordCategoryRef = useRef<WordCategory>('none');
-  const lastSpeechDurationSecRef = useRef<number>(0);
+  const lastDirUsedRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: -1 });
+  const travelDirRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: -1 });
+  const lastSoundDurationSecRef = useRef<number>(0);
+  const lastSyllableCountRef = useRef<number>(0);
+  const lastAttemptAcceptedRef = useRef<boolean | null>(null);
+  const lastAttemptAccuracyPctRef = useRef<number>(0);
+  const lastAttemptNotesRef = useRef<NoteDirectionId[]>(['A']);
 
-  const spiralRef = useRef<SpiralState>({
-    active: false,
-    centerX: CANVAS_WIDTH * 0.5,
-    centerY: CANVAS_HEIGHT * 0.5,
-    angle: 0,
-    radius: 0,
-    expanding: true,
-  });
   const customNextOriginRef = useRef<{ x: number; y: number } | null>(null);
   const lastFrameMsRef = useRef<number>(0);
   const lastUiSyncMsRef = useRef<number>(0);
 
-  const sessionTokenRef = useRef<number>(0);
-  const analysisChainRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingAnalysisCountRef = useRef<number>(0);
-  const strokeQueueRef = useRef<StrokeAnimationJob[]>([]);
+  const strokeQueueRef = useRef<StrokeJob[]>([]);
   const activeStrokeRef = useRef<ActiveStrokeState | null>(null);
 
   useEffect(() => {
@@ -142,10 +143,11 @@ export default function App() {
       point: StrokePoint | null,
       travelDx: number,
       travelDy: number,
-      isSpiraling: boolean,
-      spiralAngle: number,
       isDrawing: boolean,
-      isWaitingForWord: boolean,
+      isListeningSound: boolean,
+      isPitchAccurate: boolean,
+      previewDx: number,
+      previewDy: number,
       customOrigin: { x: number; y: number } | null,
       standbyOrigin: { x: number; y: number } | null
     ) => {
@@ -158,32 +160,42 @@ export default function App() {
 
       if (point && isDrawing) {
         oCtx.save();
-        oCtx.strokeStyle = 'rgba(24, 24, 27, 0.6)';
+        oCtx.strokeStyle = 'rgba(24, 24, 27, 0.55)';
         oCtx.lineWidth = 2;
         oCtx.beginPath();
         oCtx.arc(point.x, point.y, Math.max(6, point.radius + 4), 0, Math.PI * 2);
         oCtx.stroke();
 
-        const dirX = isSpiraling ? -Math.sin(spiralAngle) : travelDx;
-        const dirY = isSpiraling ? Math.cos(spiralAngle) : travelDy;
-
         const arrowDist = Math.max(18, point.radius + 16);
-        const ax = point.x + dirX * arrowDist;
-        const ay = point.y + dirY * arrowDist;
+        const ax = point.x + travelDx * arrowDist;
+        const ay = point.y + travelDy * arrowDist;
         oCtx.beginPath();
-        oCtx.moveTo(point.x + dirX * (point.radius + 4), point.y + dirY * (point.radius + 4));
+        oCtx.moveTo(
+          point.x + travelDx * (point.radius + 4),
+          point.y + travelDy * (point.radius + 4)
+        );
         oCtx.lineTo(ax, ay);
-        oCtx.strokeStyle = 'rgba(24, 24, 27, 0.8)';
+        oCtx.strokeStyle = 'rgba(24, 24, 27, 0.75)';
         oCtx.lineWidth = 2.5;
         oCtx.stroke();
         oCtx.restore();
-      } else if (isWaitingForWord && standbyOrigin) {
+      } else if (isListeningSound && standbyOrigin) {
         oCtx.save();
-        oCtx.strokeStyle = 'rgba(24, 24, 27, 0.45)';
-        oCtx.lineWidth = 1.75;
-        oCtx.setLineDash([4, 3]);
+        oCtx.strokeStyle = isPitchAccurate
+          ? 'rgba(5, 150, 105, 0.85)'
+          : 'rgba(217, 119, 6, 0.65)';
+        oCtx.lineWidth = isPitchAccurate ? 2.25 : 1.75;
+        if (!isPitchAccurate) {
+          oCtx.setLineDash([4, 3]);
+        }
         oCtx.beginPath();
         oCtx.arc(standbyOrigin.x, standbyOrigin.y, 10, 0, Math.PI * 2);
+        oCtx.stroke();
+
+        oCtx.setLineDash([]);
+        oCtx.beginPath();
+        oCtx.moveTo(standbyOrigin.x + previewDx * 10, standbyOrigin.y + previewDy * 10);
+        oCtx.lineTo(standbyOrigin.x + previewDx * 24, standbyOrigin.y + previewDy * 24);
         oCtx.stroke();
         oCtx.restore();
       } else if (customOrigin) {
@@ -203,69 +215,35 @@ export default function App() {
     []
   );
 
-  const enqueueCompletedUtterance = useCallback((utterance: CompletedUtterance) => {
-    const token = sessionTokenRef.current;
-    pendingAnalysisCountRef.current += 1;
+  const enqueueCompletedSound = useCallback((completed: CompletedSound) => {
+    lastAttemptAcceptedRef.current = completed.accepted;
+    lastAttemptAccuracyPctRef.current = completed.peakAccuracyPct;
+    lastAttemptNotesRef.current = completed.noteSequence;
 
-    analysisChainRef.current = analysisChainRef.current
-      .then(async () => {
-        if (token !== sessionTokenRef.current) return;
+    if (!completed.accepted || completed.segments.length === 0) {
+      return;
+    }
 
-        try {
-          const result = await analyzeCompletedSpeech(utterance.wavBase64, 'audio/wav');
-          if (token !== sessionTokenRef.current) return;
+    lastSoundDurationSecRef.current = completed.durationSec;
+    lastSyllableCountRef.current = completed.syllableCount;
 
-          setMicError(null);
+    const segments: StrokeSegmentJob[] = completed.segments.map((seg) => ({
+      noteId: seg.noteId,
+      dx: seg.dx,
+      dy: seg.dy,
+      lengthPx: Math.max(10, seg.durationSec * speedRef.current),
+      samples: seg.samples,
+    }));
 
-          let matchedWord = '';
-          let matchedCategory: WordCategory = 'none';
-          for (const item of result.items) {
-            if (item.category !== 'none') {
-              matchedWord = item.word;
-              matchedCategory = item.category;
-            }
-          }
+    const totalLengthPx = segments.reduce((sum, seg) => sum + seg.lengthPx, 0);
 
-          if (matchedCategory !== 'none') {
-            const spec = WORD_DIRECTION_MAP[matchedCategory];
-            activeWordRef.current = matchedWord;
-            activeWordCategoryRef.current = matchedCategory;
-            pendingModeRef.current = spec.mode;
-            if (spec.mode === 'linear') {
-              travelDirRef.current = { dx: spec.dx, dy: spec.dy };
-            }
-          } else {
-            activeWordRef.current = result.transcript;
-            activeWordCategoryRef.current = 'none';
-          }
-
-          lastSpeechDurationSecRef.current = utterance.durationSec;
-
-          const totalLengthPx = Math.max(12, utterance.durationSec * speedRef.current);
-          strokeQueueRef.current.push({
-            totalLengthPx,
-            durationSec: utterance.durationSec,
-            colorSamples: utterance.colorSamples,
-            mode: pendingModeRef.current,
-            dx: travelDirRef.current.dx,
-            dy: travelDirRef.current.dy,
-          });
-        } catch (err) {
-          if (token !== sessionTokenRef.current) return;
-          const message =
-            err instanceof Error ? err.message : 'Failed to recognize spoken word.';
-          setMicError(message);
-        } finally {
-          if (token === sessionTokenRef.current) {
-            pendingAnalysisCountRef.current = Math.max(0, pendingAnalysisCountRef.current - 1);
-          }
-        }
-      })
-      .catch(() => {
-        if (token === sessionTokenRef.current) {
-          pendingAnalysisCountRef.current = Math.max(0, pendingAnalysisCountRef.current - 1);
-        }
-      });
+    strokeQueueRef.current.push({
+      totalLengthPx,
+      durationSec: completed.durationSec,
+      syllableCount: completed.syllableCount,
+      hue: completed.hue,
+      segments,
+    });
   }, []);
 
   const tick = useCallback(
@@ -283,13 +261,13 @@ export default function App() {
           : 0.016;
       lastFrameMsRef.current = nowMs;
 
-      // 1. Analyze live microphone input, but wait until the word finishes before drawing
+      // 1. Analyze vocal input, buffering sequential notes until phrase completes
       const sample = analyzer.analyze(nowMs);
-      if (sample.justEndedLine && sample.completedUtterance) {
-        enqueueCompletedUtterance(sample.completedUtterance);
+      if (sample.justEndedLine && sample.completedSound) {
+        enqueueCompletedSound(sample.completedSound);
       }
 
-      // 2. Pop next completed-speech stroke job if idle
+      // 2. Start next completed phrase's multi-direction stroke once idle
       if (!activeStrokeRef.current && strokeQueueRef.current.length > 0) {
         const job = strokeQueueRef.current.shift()!;
         lineCountRef.current += 1;
@@ -307,27 +285,19 @@ export default function App() {
           origin = { x: CANVAS_WIDTH * 0.5, y: CANVAS_HEIGHT * 0.5 };
         }
 
-        if (job.mode === 'spiral') {
-          spiralRef.current = {
-            active: true,
-            centerX: origin.x,
-            centerY: origin.y,
-            angle: 0,
-            radius: 0,
-            expanding: true,
-          };
-        } else {
-          spiralRef.current.active = false;
-          travelDirRef.current = { dx: job.dx, dy: job.dy };
-          lastDirUsedRef.current = { dx: job.dx, dy: job.dy };
-        }
+        const firstSeg = job.segments[0];
+        travelDirRef.current = { dx: firstSeg.dx, dy: firstSeg.dy };
+        lastDirUsedRef.current = { dx: firstSeg.dx, dy: firstSeg.dy };
 
-        const firstSample = job.colorSamples[0] ?? { hue: sample.hue, lightness: 48 };
-        const startColor = `hsl(${firstSample.hue}, 86%, ${firstSample.lightness}%)`;
+        const firstSample = firstSeg.samples[0] ?? {
+          hue: job.hue,
+          widthPx: DEFAULT_LINE_WIDTH_PX,
+        };
+        const startColor = `hsl(${firstSample.hue}, 86%, ${STROKE_LIGHTNESS_PCT}%)`;
         const startPoint: StrokePoint = {
           x: origin.x,
           y: origin.y,
-          radius: CONSTANT_RADIUS,
+          radius: Math.max(0.5, firstSample.widthPx / 2),
           color: startColor,
         };
         drawBrushCap(ctx, startPoint.x, startPoint.y, startPoint.radius, startPoint.color);
@@ -337,110 +307,106 @@ export default function App() {
         activeStrokeRef.current = {
           ...job,
           drawnPx: 0,
+          segmentIdx: 0,
+          segmentDrawnPx: 0,
         };
       }
 
-      // 3. Animate the active stroke whose length matches speech duration
+      // 3. Draw connected note sequence, turning smoothly into each note's direction
       if (activeStrokeRef.current && currentPointRef.current) {
         const active = activeStrokeRef.current;
-        const remainingPx = active.totalLengthPx - active.drawnPx;
+        const remainingTotalPx = active.totalLengthPx - active.drawnPx;
         const drawRatePxPerSec = Math.max(
           speedRef.current * 2.4,
-          active.totalLengthPx / 0.45
+          active.totalLengthPx / 0.55
         );
-        const frameDist = Math.min(remainingPx, drawRatePxPerSec * deltaSec);
-        const numSubSteps = Math.max(1, Math.ceil(frameDist / 3.5));
-        const subStep = frameDist / numSubSteps;
+        let remainingThisFrame = Math.min(remainingTotalPx, drawRatePxPerSec * deltaSec);
+        let guard = 0;
 
-        for (let i = 0; i < numSubSteps; i++) {
+        while (remainingThisFrame > 0.01 && guard < 128) {
+          guard += 1;
           const curr = currentPointRef.current;
           if (!curr) break;
 
-          active.drawnPx += subStep;
-          const progress = Math.min(1, active.drawnPx / active.totalLengthPx);
+          while (
+            active.segmentIdx < active.segments.length - 1 &&
+            active.segmentDrawnPx >= active.segments[active.segmentIdx].lengthPx - 0.01
+          ) {
+            active.segmentIdx += 1;
+            active.segmentDrawnPx = 0;
+            const nextSeg = active.segments[active.segmentIdx];
+            travelDirRef.current = { dx: nextSeg.dx, dy: nextSeg.dy };
+          }
+
+          const seg = active.segments[active.segmentIdx];
+          const segRemaining = Math.max(0.1, seg.lengthPx - active.segmentDrawnPx);
+          const step =
+            active.segmentIdx < active.segments.length - 1
+              ? Math.min(3.5, remainingThisFrame, segRemaining)
+              : Math.min(3.5, remainingThisFrame);
+
+          remainingThisFrame -= step;
+          active.drawnPx += step;
+          active.segmentDrawnPx += step;
+
+          const segProgress = Math.min(1, active.segmentDrawnPx / Math.max(1, seg.lengthPx));
           const sampleIdx = Math.min(
-            active.colorSamples.length - 1,
-            Math.floor(progress * active.colorSamples.length)
+            seg.samples.length - 1,
+            Math.floor(segProgress * seg.samples.length)
           );
-          const cs = active.colorSamples[sampleIdx] ?? { hue: sample.hue, lightness: 48 };
-          const segColor = `hsl(${cs.hue}, 86%, ${cs.lightness}%)`;
+          const s = seg.samples[sampleIdx] ?? {
+            hue: active.hue,
+            widthPx: DEFAULT_LINE_WIDTH_PX,
+          };
+          const segColor = `hsl(${s.hue}, 86%, ${STROKE_LIGHTNESS_PCT}%)`;
+          const segRadius = Math.max(0.5, s.widthPx / 2);
 
-          let nextX = curr.x;
-          let nextY = curr.y;
+          let { dx, dy } = travelDirRef.current;
+          let nextX = curr.x + dx * step;
+          let nextY = curr.y + dy * step;
 
-          if (active.mode === 'spiral' && spiralRef.current.active) {
-            const sp = spiralRef.current;
-            const effR = Math.max(8, sp.radius);
-            const dAngle = (subStep * 0.92) / effR;
-            const dRadius = (sp.expanding ? 1 : -1) * subStep * 0.14;
-            sp.angle += dAngle;
-            sp.radius += dRadius;
+          const hitLeft = nextX <= EDGE_PAD && dx < -0.01;
+          const hitRight = nextX >= CANVAS_WIDTH - EDGE_PAD && dx > 0.01;
+          const hitTop = nextY <= EDGE_PAD && dy < -0.01;
+          const hitBottom = nextY >= CANVAS_HEIGHT - EDGE_PAD && dy > 0.01;
 
-            if (sp.radius >= 88) {
-              sp.radius = 88;
-              sp.expanding = false;
-            } else if (sp.radius <= 4 && !sp.expanding) {
-              sp.radius = 4;
-              sp.expanding = true;
-            }
-
-            const clamped = clampPoint(
-              sp.centerX + Math.cos(sp.angle) * sp.radius,
-              sp.centerY + Math.sin(sp.angle) * sp.radius
-            );
+          if (hitLeft || hitRight || hitTop || hitBottom) {
+            const clamped = clampPoint(nextX, nextY);
             nextX = clamped.x;
             nextY = clamped.y;
 
-            const sdx = nextX - curr.x;
-            const sdy = nextY - curr.y;
-            const stepDist = Math.hypot(sdx, sdy);
-            if (stepDist > 0.01) {
-              lastDirUsedRef.current = { dx: sdx / stepDist, dy: sdy / stepDist };
+            const hitsWall = (candDx: number, candDy: number) =>
+              (nextX <= EDGE_PAD && candDx < -0.01) ||
+              (nextX >= CANVAS_WIDTH - EDGE_PAD && candDx > 0.01) ||
+              (nextY <= EDGE_PAD && candDy < -0.01) ||
+              (nextY >= CANVAS_HEIGHT - EDGE_PAD && candDy > 0.01);
+
+            const cwDx = -dy;
+            const cwDy = dx;
+            const ccwDx = dy;
+            const ccwDy = -dx;
+
+            if (!hitsWall(cwDx, cwDy)) {
+              dx = cwDx;
+              dy = cwDy;
+            } else if (!hitsWall(ccwDx, ccwDy)) {
+              dx = ccwDx;
+              dy = ccwDy;
             } else {
-              lastDirUsedRef.current = {
-                dx: -Math.sin(sp.angle),
-                dy: Math.cos(sp.angle),
-              };
+              dx = -dx;
+              dy = -dy;
             }
-          } else {
-            let { dx, dy } = travelDirRef.current;
-            nextX = curr.x + dx * subStep;
-            nextY = curr.y + dy * subStep;
-
-            const hitLeft = nextX <= EDGE_PAD && dx < 0;
-            const hitRight = nextX >= CANVAS_WIDTH - EDGE_PAD && dx > 0;
-            const hitTop = nextY <= EDGE_PAD && dy < 0;
-            const hitBottom = nextY >= CANVAS_HEIGHT - EDGE_PAD && dy > 0;
-
-            if (hitLeft || hitRight || hitTop || hitBottom) {
-              const clamped = clampPoint(nextX, nextY);
-              nextX = clamped.x;
-              nextY = clamped.y;
-              let rotDx = -dy;
-              let rotDy = dx;
-              if (
-                (nextX <= EDGE_PAD && rotDx < 0) ||
-                (nextX >= CANVAS_WIDTH - EDGE_PAD && rotDx > 0) ||
-                (nextY <= EDGE_PAD && rotDy < 0) ||
-                (nextY >= CANVAS_HEIGHT - EDGE_PAD && rotDy > 0)
-              ) {
-                const tempDx = rotDx;
-                rotDx = -rotDy;
-                rotDy = tempDx;
-              }
-              dx = rotDx;
-              dy = rotDy;
-              travelDirRef.current = { dx, dy };
-            }
-            lastDirUsedRef.current = { dx, dy };
+            travelDirRef.current = { dx, dy };
           }
+          lastDirUsedRef.current = { dx, dy };
 
           const nextPoint: StrokePoint = {
             x: nextX,
             y: nextY,
-            radius: CONSTANT_RADIUS,
+            radius: segRadius,
             color: segColor,
           };
+
           drawVariableSegment(ctx, curr, nextPoint);
           currentPointRef.current = nextPoint;
           lastEndPointRef.current = { x: nextPoint.x, y: nextPoint.y };
@@ -448,35 +414,51 @@ export default function App() {
 
         if (active.drawnPx >= active.totalLengthPx - 0.05) {
           currentPointRef.current = null;
-          spiralRef.current.active = false;
           activeStrokeRef.current = null;
         }
       }
 
       const isDrawingLine = activeStrokeRef.current !== null;
-      const isAnalyzing = pendingAnalysisCountRef.current > 0;
-      const phase: SpeechPhase = isDrawingLine
+      const phase: StrokePhase = isDrawingLine
         ? 'drawing'
         : sample.isSoundActive
-          ? 'speaking'
-          : isAnalyzing
-            ? 'analyzing'
-            : 'idle';
+          ? 'listening_sound'
+          : 'idle';
 
+      const previewSpec = NOTE_MAP[sample.noteId];
       drawOverlayReticle(
         currentPointRef.current,
         travelDirRef.current.dx,
         travelDirRef.current.dy,
-        spiralRef.current.active,
-        spiralRef.current.angle,
         isDrawingLine,
-        sample.isSoundActive || isAnalyzing,
+        sample.isSoundActive,
+        sample.isPitchAccurate,
+        previewSpec.dx,
+        previewSpec.dy,
         customNextOriginRef.current,
         getNextOriginPreview()
       );
 
       if (nowMs - lastUiSyncMsRef.current >= 40) {
         lastUiSyncMsRef.current = nowMs;
+        const activeWidthPx =
+          isDrawingLine && currentPointRef.current
+            ? currentPointRef.current.radius * 2
+            : sample.isSoundActive
+              ? sample.widthPx
+              : DEFAULT_LINE_WIDTH_PX;
+        const displaySyllables = sample.isSoundActive
+          ? sample.syllableCount
+          : isDrawingLine && activeStrokeRef.current
+            ? activeStrokeRef.current.syllableCount
+            : lastSyllableCountRef.current;
+        const displayHueInfo = syllablesToHue(Math.max(1, displaySyllables));
+        const activeDrawingNoteId =
+          isDrawingLine && activeStrokeRef.current
+            ? activeStrokeRef.current.segments[activeStrokeRef.current.segmentIdx]?.noteId ??
+              sample.noteId
+            : sample.noteId;
+
         setTelemetry({
           isListening: true,
           isSoundActive: sample.isSoundActive,
@@ -484,28 +466,35 @@ export default function App() {
           db: sample.db,
           noiseFloorDb: sample.noiseFloorDb,
           volumeNorm: sample.volumeNorm,
-          lightness: sample.lightness,
+          widthPx: activeWidthPx,
           pitchHz: sample.pitchHz,
-          hue: sample.hue,
-          activeWord: activeWordRef.current,
-          activeWordCategory: activeWordCategoryRef.current,
-          lastSpeechDurationSec: lastSpeechDurationSecRef.current,
+          noteId: activeDrawingNoteId,
+          targetHz: sample.targetHz,
+          detectedOctave: sample.detectedOctave,
+          scaleSemitonesFromA: sample.scaleSemitonesFromA,
+          centsOff: sample.centsOff,
+          accuracyPct: sample.accuracyPct,
+          isPitchAccurate: sample.isPitchAccurate,
+          liveNoteSequence: sample.liveNoteSequence,
+          syllableCount: displaySyllables,
+          hue: displayHueInfo.hue,
+          syllableColorName: displayHueInfo.colorName,
+          lastSoundDurationSec: lastSoundDurationSecRef.current,
+          lastAttemptAccepted: lastAttemptAcceptedRef.current,
+          lastAttemptAccuracyPct: lastAttemptAccuracyPctRef.current,
+          lastAttemptNotes: lastAttemptNotesRef.current,
           travelDx: travelDirRef.current.dx,
           travelDy: travelDirRef.current.dy,
-          isSpiraling:
-            activeStrokeRef.current?.mode === 'spiral' || pendingModeRef.current === 'spiral',
           lineCount: lineCountRef.current,
         });
       }
 
       rafRef.current = requestAnimationFrame(tick);
     },
-    [drawOverlayReticle, enqueueCompletedUtterance, getNextOriginPreview]
+    [drawOverlayReticle, enqueueCompletedSound, getNextOriginPreview]
   );
 
   const stopMicrophone = useCallback(() => {
-    sessionTokenRef.current += 1;
-    pendingAnalysisCountRef.current = 0;
     strokeQueueRef.current = [];
     activeStrokeRef.current = null;
 
@@ -515,7 +504,6 @@ export default function App() {
     }
     analyzerRef.current?.stop();
     currentPointRef.current = null;
-    spiralRef.current.active = false;
     lastFrameMsRef.current = 0;
     setIsListening(false);
     setTelemetry((prev) => ({
@@ -523,16 +511,20 @@ export default function App() {
       isListening: false,
       isSoundActive: false,
       phase: 'idle',
-      isSpiraling: false,
+      accuracyPct: 0,
+      isPitchAccurate: false,
+      liveNoteSequence: [],
+      widthPx: DEFAULT_LINE_WIDTH_PX,
     }));
     drawOverlayReticle(
       null,
       travelDirRef.current.dx,
       travelDirRef.current.dy,
       false,
-      0,
       false,
       false,
+      travelDirRef.current.dx,
+      travelDirRef.current.dy,
       customNextOriginRef.current,
       null
     );
@@ -546,7 +538,6 @@ export default function App() {
       }
       analyzerRef.current.setGateDb(gateDb);
       await analyzerRef.current.start();
-
       setIsListening(true);
       lastFrameMsRef.current = 0;
       lastUiSyncMsRef.current = 0;
@@ -571,7 +562,6 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      sessionTokenRef.current += 1;
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
       }
@@ -590,33 +580,35 @@ export default function App() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    sessionTokenRef.current += 1;
-    pendingAnalysisCountRef.current = 0;
     strokeQueueRef.current = [];
     activeStrokeRef.current = null;
-
     clearPaintingCanvas(ctx);
     lineCountRef.current = 0;
     currentPointRef.current = null;
     lastEndPointRef.current = null;
-    lastDirUsedRef.current = { dx: 1, dy: 0 };
+    lastDirUsedRef.current = { dx: 0, dy: -1 };
     customNextOriginRef.current = null;
-    spiralRef.current.active = false;
-    pendingModeRef.current = 'linear';
-    travelDirRef.current = { dx: 1, dy: 0 };
-    activeWordRef.current = '';
-    activeWordCategoryRef.current = 'none';
-    lastSpeechDurationSecRef.current = 0;
-    drawOverlayReticle(null, 1, 0, false, 0, false, false, null, null);
+    travelDirRef.current = { dx: 0, dy: -1 };
+    lastSoundDurationSecRef.current = 0;
+    lastSyllableCountRef.current = 0;
+    lastAttemptAcceptedRef.current = null;
+    lastAttemptAccuracyPctRef.current = 0;
+    lastAttemptNotesRef.current = ['A'];
+    drawOverlayReticle(null, 0, -1, false, false, false, 0, -1, null, null);
     setTelemetry((prev) => ({
       ...prev,
       phase: 'idle',
-      activeWord: '',
-      activeWordCategory: 'none',
-      lastSpeechDurationSec: 0,
-      travelDx: 1,
-      travelDy: 0,
-      isSpiraling: false,
+      liveNoteSequence: [],
+      syllableCount: 0,
+      hue: 6,
+      syllableColorName: 'Red',
+      lastSoundDurationSec: 0,
+      lastAttemptAccepted: null,
+      lastAttemptAccuracyPct: 0,
+      lastAttemptNotes: ['A'],
+      travelDx: 0,
+      travelDy: -1,
+      widthPx: DEFAULT_LINE_WIDTH_PX,
       lineCount: 0,
     }));
   };
@@ -643,9 +635,10 @@ export default function App() {
         travelDirRef.current.dx,
         travelDirRef.current.dy,
         false,
-        0,
         false,
         false,
+        travelDirRef.current.dx,
+        travelDirRef.current.dy,
         customNextOriginRef.current,
         null
       );
@@ -677,7 +670,7 @@ export default function App() {
               href="#acoustic-guide"
               className="hover:text-zinc-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Acoustic Guide
+              Pitch & Hue Guide
             </a>
             <a
               href="#how-to-paint"
@@ -721,7 +714,7 @@ export default function App() {
               Voice-Operated Painting Studio
             </h1>
             <p className="mt-1 text-sm text-zinc-600">
-              Speak a Hebrew word and pause — the line draws to match your speech duration, starting 5 px ahead each time.
+              Sing single notes or note sequences (A–E, any octave) at {ACCURACY_THRESHOLD_PCT}%+ accuracy, vary syllables for hue, and pause to draw.
             </p>
           </div>
 
@@ -783,8 +776,8 @@ export default function App() {
                       Your voice is the brush
                     </h2>
                     <p className="mt-1.5 text-sm text-zinc-600 leading-relaxed">
-                      Finish speaking a Hebrew word to steer direction, match line length to speech
-                      duration, and paint with pitch and volume.
+                      Sing notes A–E (any octave) inside the {ACCURACY_THRESHOLD_PCT}%+ zone—string
+                      multiple notes together to bend the line, use syllables for color, and pause to paint.
                     </p>
                     <button
                       type="button"
@@ -807,7 +800,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Right Deck: Live Acoustic Telemetry */}
+          {/* Right Deck: Live Acoustic Telemetry & Pitch Scale */}
           <AcousticInspector
             telemetry={telemetry}
             gateDb={gateDb}
@@ -817,7 +810,7 @@ export default function App() {
           />
         </div>
 
-        {/* Full Phonetic & Semantic Mapping Reference */}
+        {/* Full Musical Note & Syllable Hue Reference */}
         <MappingGuide />
       </main>
     </div>
